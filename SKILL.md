@@ -32,7 +32,24 @@ wwwd.caf.fr tab, with a 5-minute JWT the portal mints at
   signs out (measured 2026-11). Ask the user to keep it open; after a close,
   `caf connect` and a new sign-in are needed.
 - `caf whoami` proves the binding (name, CAF code, dossier number).
-- Overrides: `CAF_CDP_URL`, `CAF_CHROME_PROFILE`, `CAF_DOWNLOAD_DIR`.
+- Saved session (vault contract): `caf login` on the Mac saves the signed-in
+  browser's caf.fr session cookies to `~/.config/caf-cli/config.json` (chmod
+  600) and, through `claudine-secret auth save caf`, to the vault.
+  `--no-sync` keeps it local with a `.pending` marker; `caf auth-sync` pushes
+  it later (exit 3 while still pending). The bot manager's cookies (`__uzm*`,
+  `uzmx*`, `__ss*`) and analytics ids are never saved: they stay with the
+  browser that earned them.
+- When the dedicated Chrome lands on the login page, the CLI injects the saved
+  session once (vault first, then the local file; a pending local login
+  wins) over `Network.setCookies` and reopens Mon Compte.
+- Linux without a display (`DISPLAY`/`WAYLAND_DISPLAY` unset) runs Chrome
+  `--headless=new` and never opens a window; `CAF_HEADLESS=1|0` forces it.
+  There, signed-out errors say: log in on the Mac with `caf login`, then
+  `caf auth-sync`.
+- `caf auth-status --json`: source (vault, local, pending, none), pending,
+  last sync, cookie count, saved time and earliest expiry. No values.
+- Overrides: `CAF_CDP_URL`, `CAF_CHROME_PROFILE`, `CAF_DOWNLOAD_DIR`,
+  `CAF_HEADLESS`.
 
 ## Output conventions
 
@@ -51,6 +68,7 @@ wwwd.caf.fr tab, with a 5-minute JWT the portal mints at
 ```bash
 # Read
 caf connect --json                     # open the window; signed in or not (returns at once)
+caf auth-status --json                 # where the saved session lives (no secrets)
 caf whoami --json                      # name, CAF code, dossier number, unread flag
 caf profil                             # household members, situation, address
 caf paiements --limit 5                # payments, latest first, with the benefits each covers
@@ -130,3 +148,9 @@ caf login                              # terminal only: wait for a manual sign-i
 - `courriers` subjects for letters are always "Courrier de votre Caf"; the real
   subject is only in the PDF (`pdftotext` its first lines to name the file).
 - `caf send --yes` is not idempotent: running it twice sends two emails.
+- Measured 2026-12-01 on a Scaleway box (AS12876), headless Chrome 158: the
+  very first navigation to wwwd.caf.fr lands on Radware's
+  `validate.perfdrive.com` hCaptcha page ("Radware Bot Manager Captcha"),
+  before any login page, so the saved session is never even injected. The CLI
+  stops there with an error naming the host; it never answers a bot check.
+  caf.fr is usable from the Mac's windowed Chrome only.
