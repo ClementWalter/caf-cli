@@ -55,6 +55,8 @@ ORIGIN = "https://wwwd.caf.fr"
 HOME_URL = f"{ORIGIN}/wps/myportal/caffr/moncompte/tableaudebord"
 LOGIN_HOST = "connect.caf.fr"
 TOKEN_PATH = "/wps/s/GenerateTokenJwt/"
+# Where Radware's bot manager sends a browser it wants to see solve a CAPTCHA.
+BOT_CHECK_HOST = "perfdrive.com"
 CHROME_PATHS = [
     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
     "/Applications/Chromium.app/Contents/MacOS/Chromium",
@@ -574,6 +576,11 @@ def not_logged() -> str:
 def signed_out_error(href: str, injected: dict | None) -> str:
     """Why the tab is not on Mon Compte, and the fix."""
     host = urllib.parse.urlparse(href).hostname or href or "a blank page"
+    if host.endswith(BOT_CHECK_HOST):
+        return (f"caf.fr's Radware bot manager answered with a CAPTCHA ({host}) before any login page, so "
+                "no session can be used from this browser. This CLI never answers a bot check: run caf on a "
+                "machine caf.fr lets through (the Mac's windowed Chrome); headless Chrome on a datacenter IP "
+                "is challenged.")
     if host != LOGIN_HOST:
         return (f"caf.fr did not open Mon Compte: the browser landed on {host} instead of {LOGIN_HOST} or "
                 f"{urllib.parse.urlparse(ORIGIN).hostname} (bot check or outage). Retry later; "

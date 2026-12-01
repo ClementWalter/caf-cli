@@ -148,3 +148,9 @@ caf login                              # terminal only: wait for a manual sign-i
 - `courriers` subjects for letters are always "Courrier de votre Caf"; the real
   subject is only in the PDF (`pdftotext` its first lines to name the file).
 - `caf send --yes` is not idempotent: running it twice sends two emails.
+- Measured 2026-12-01 on a Scaleway box (AS12876), headless Chrome 158: the
+  very first navigation to wwwd.caf.fr lands on Radware's
+  `validate.perfdrive.com` hCaptcha page ("Radware Bot Manager Captcha"),
+  before any login page, so the saved session is never even injected. The CLI
+  stops there with an error naming the host; it never answers a bot check.
+  caf.fr is usable from the Mac's windowed Chrome only.

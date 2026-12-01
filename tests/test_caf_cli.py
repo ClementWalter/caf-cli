@@ -599,6 +599,14 @@ def test_signed_out_error_names_bot_check_host():
     assert "validate.perfdrive.com" in cc.signed_out_error("https://validate.perfdrive.com/x?ssa=1", None)
 
 
+def test_signed_out_error_says_captcha_is_never_answered():
+    assert "never answers a bot check" in cc.signed_out_error("https://validate.perfdrive.com/x?ssa=1", None)
+
+
+def test_signed_out_error_unknown_host_names_it():
+    assert "example.org" in cc.signed_out_error("https://example.org/maintenance", None)
+
+
 def test_signed_out_error_headless_names_the_fix(monkeypatch):
     monkeypatch.setenv("CAF_HEADLESS", "1")
     assert "`caf auth-sync`" in cc.signed_out_error("https://connect.caf.fr/connexionappli/", None)
