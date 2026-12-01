@@ -446,5 +446,293 @@ def test_no_chrome_names_the_fix():
     assert "drop --no-launch or start Chrome" in out
 
 
+
+# --- saved session (vault contract) ----------------------------------------
+
+class StubBroker:
+    """Stands in for `claudine-secret`: canned answers per operation, records what it was given."""
+
+    def __init__(self):
+        self.answers: dict[str, dict] = {}
+        self.calls: list[tuple[str, dict | None]] = []
+
+    def __call__(self, operation, config=None):
+        self.calls.append((operation, config))
+        return self.answers.get(operation, {})
+
+
+@pytest.fixture(autouse=True)
+def isolated_session(monkeypatch, tmp_path):
+    """No test reads or writes the real ~/.config/caf-cli or the real vault."""
+    monkeypatch.setattr(cc, "CONFIG_PATH", tmp_path / "caf-cli" / "config.json")
+    broker = StubBroker()
+    monkeypatch.setattr(cc, "auth_broker", broker)
+    monkeypatch.setattr(cc, "broker_helper", lambda: str(tmp_path / "no-broker"))
+    monkeypatch.setenv("CAF_HEADLESS", "0")
+    return broker
+
+
+FUTURE = 4_000_000_000
+NOW = 2_000_000_000
+BROWSER_COOKIES = [
+    {"name": "JSESSIONID", "value": "s1", "domain": "wwwd.caf.fr", "path": "/", "expires": -1,
+     "secure": True, "httpOnly": True, "session": True, "size": 12},
+    {"name": "LtpaToken2", "value": "s2", "domain": ".caf.fr", "path": "/", "expires": FUTURE,
+     "secure": True, "httpOnly": True, "session": False, "sameSite": "Lax"},
+    {"name": "__uzma", "value": "bot", "domain": "wwwd.caf.fr", "path": "/", "expires": FUTURE},
+    {"name": "dtCookie", "value": "rum", "domain": ".caf.fr", "path": "/", "expires": -1},
+    {"name": "SID", "value": "other", "domain": ".example.com", "path": "/", "expires": FUTURE},
+]
+
+
+def saved(cookies=None, saved_at="2026-12-01T10:00:00Z"):
+    return {"cookies": cc.shareable_cookies(BROWSER_COOKIES) if cookies is None else cookies, "saved_at": saved_at}
+
+
+def write_local(cfg, pending=False):
+    cc.CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    cc.CONFIG_PATH.write_text(json.dumps(cfg))
+    if pending:
+        cc.CONFIG_PATH.with_suffix(".pending").touch()
+
+
+def test_shareable_cookies_keep_session_cookies():
+    assert [c["name"] for c in cc.shareable_cookies(BROWSER_COOKIES)] == ["JSESSIONID", "LtpaToken2"]
+
+
+def test_shareable_cookies_session_cookie_has_no_expiry():
+    assert "expires" not in cc.shareable_cookies(BROWSER_COOKIES)[0]
+
+
+def test_shareable_cookies_drop_cdp_only_fields():
+    assert "session" not in cc.shareable_cookies(BROWSER_COOKIES)[0]
+
+
+def test_cookie_params_drop_expired():
+    expired = {"name": "old", "value": "v", "domain": ".caf.fr", "path": "/", "expires": NOW - 1}
+    assert cc.cookie_params([expired], NOW) == []
+
+
+def test_cookie_params_keep_session_cookie():
+    assert len(cc.cookie_params(saved()["cookies"], NOW)) == 2
+
+
+def test_load_session_prefers_pending_local(isolated_session):
+    write_local(saved(saved_at="local"), pending=True)
+    isolated_session.answers["load"] = saved(saved_at="vault")
+    assert cc.load_session()[1] == "pending"
+
+
+def test_load_session_prefers_vault_over_local(isolated_session):
+    write_local(saved(saved_at="local"))
+    isolated_session.answers["load"] = saved(saved_at="vault")
+    assert cc.load_session()[0]["saved_at"] == "vault"
+
+
+def test_load_session_falls_back_to_local():
+    write_local(saved(saved_at="local"))
+    assert cc.load_session()[1] == "local"
+
+
+def test_load_session_none_when_nothing_saved():
+    assert cc.load_session() == ({}, "none")
+
+
+def test_save_session_config_is_private():
+    cc.save_session_config(saved(), sync=False)
+    assert cc.CONFIG_PATH.stat().st_mode & 0o777 == 0o600
+
+
+def test_save_without_sync_leaves_pending_marker():
+    cc.save_session_config(saved(), sync=False)
+    assert cc.CONFIG_PATH.with_suffix(".pending").exists()
+
+
+def test_save_without_sync_never_calls_broker(isolated_session):
+    cc.save_session_config(saved(), sync=False)
+    assert isolated_session.calls == []
+
+
+def test_save_synced_to_vault_clears_marker(isolated_session, monkeypatch, tmp_path):
+    helper = tmp_path / "claudine-secret"
+    helper.touch()
+    monkeypatch.setattr(cc, "broker_helper", lambda: str(helper))
+    isolated_session.answers["save"] = {"source": "vault", "pending": False}
+    cc.save_session_config(saved())
+    assert not cc.CONFIG_PATH.with_suffix(".pending").exists()
+
+
+def test_save_without_broker_keeps_local_as_source():
+    cc.save_session_config(saved())
+    assert not cc.CONFIG_PATH.with_suffix(".pending").exists()
+
+
+def test_session_summary_has_no_cookie_values():
+    assert "s2" not in json.dumps(cc.session_summary(saved(), NOW))
+
+
+def test_session_summary_earliest_expiry():
+    assert cc.session_summary(saved(), NOW)["earliest_expiry"] == "2096-10-02T07:06:40Z"
+
+
+@pytest.mark.parametrize("env,expected", [("1", True), ("0", False), ("false", False)])
+def test_headless_forced_by_env(monkeypatch, env, expected):
+    monkeypatch.setenv("CAF_HEADLESS", env)
+    assert cc.headless() is expected
+
+
+def test_headless_on_linux_without_display(monkeypatch):
+    monkeypatch.delenv("CAF_HEADLESS")
+    monkeypatch.delenv("DISPLAY", raising=False)
+    monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+    monkeypatch.setattr(cc.sys, "platform", "linux")
+    assert cc.headless() is True
+
+
+def test_headless_not_on_mac(monkeypatch):
+    monkeypatch.delenv("CAF_HEADLESS")
+    monkeypatch.setattr(cc.sys, "platform", "darwin")
+    assert cc.headless() is False
+
+
+def test_signed_out_error_names_bot_check_host():
+    assert "validate.perfdrive.com" in cc.signed_out_error("https://validate.perfdrive.com/x?ssa=1", None)
+
+
+def test_signed_out_error_headless_names_the_fix(monkeypatch):
+    monkeypatch.setenv("CAF_HEADLESS", "1")
+    assert "`caf auth-sync`" in cc.signed_out_error("https://connect.caf.fr/connexionappli/", None)
+
+
+def test_signed_out_error_rejected_session_says_expired():
+    msg = cc.signed_out_error("https://connect.caf.fr/connexionappli/", {"source": "vault", "saved_at": "x"})
+    assert "has expired" in msg
+
+
+class CookieJarTab:
+    """A browser that opens Mon Compte once the given cookie is set; records setCookies."""
+
+    def __init__(self, opens_with="LtpaToken2"):
+        self.opens_with = opens_with
+        self.cookies: list[dict] = []
+        self.visited: list[str] = []
+
+    def href(self):
+        if any(c["name"] == self.opens_with for c in self.cookies):
+            return cc.HOME_URL
+        return "https://connect.caf.fr/connexionappli/dist/#/login"
+
+    def navigate(self, url):
+        self.visited.append(url)
+        return self.href()
+
+    def call(self, method, params=None):
+        if method == "Network.setCookies":
+            self.cookies.extend(params["cookies"])
+        if method == "Network.getAllCookies":
+            return {"cookies": BROWSER_COOKIES}
+        return {}
+
+    def ev(self, expression):
+        return {"codeOrga": "000", "matricule": "1234567"}
+
+
+def test_ensure_on_portal_injects_saved_session():
+    write_local(saved())
+    tab = CookieJarTab()
+    cc.Caf(tab).ensure_on_portal()
+    assert tab.href() == cc.HOME_URL
+
+
+def test_ensure_on_portal_never_injects_bot_cookies():
+    write_local({"cookies": [dict(BROWSER_COOKIES[2])], "saved_at": "x"})
+    tab = CookieJarTab(opens_with="__uzma")
+    with pytest.raises(click.ClickException):
+        cc.Caf(tab).ensure_on_portal()
+
+
+def test_ensure_on_portal_headless_without_session_names_the_fix(monkeypatch):
+    monkeypatch.setenv("CAF_HEADLESS", "1")
+    with pytest.raises(click.ClickException, match="caf login"):
+        cc.Caf(CookieJarTab()).ensure_on_portal()
+
+
+def test_ensure_on_portal_rejected_session_says_expired():
+    write_local(saved(cookies=[{"name": "Stale", "value": "v", "domain": ".caf.fr", "path": "/"}]))
+    with pytest.raises(click.ClickException, match="has expired"):
+        cc.Caf(CookieJarTab()).ensure_on_portal()
+
+
+def test_login_no_sync_saves_shareable_cookies(monkeypatch):
+    tab = CookieJarTab()
+    tab.cookies = [{"name": "LtpaToken2"}]
+    monkeypatch.setattr(cc, "open_tab", lambda url, launch: tab)
+    CliRunner().invoke(cc.cli, ["login", "--no-sync"])
+    assert [c["name"] for c in json.loads(cc.CONFIG_PATH.read_text())["cookies"]] == ["JSESSIONID", "LtpaToken2"]
+
+
+def test_login_no_sync_reports_pending(monkeypatch):
+    tab = CookieJarTab()
+    tab.cookies = [{"name": "LtpaToken2"}]
+    monkeypatch.setattr(cc, "open_tab", lambda url, launch: tab)
+    assert "caf auth-sync" in CliRunner().invoke(cc.cli, ["login", "--no-sync"]).output
+
+
+def test_login_headless_without_session_fails_with_fix(monkeypatch):
+    monkeypatch.setenv("CAF_HEADLESS", "1")
+    monkeypatch.setattr(cc, "open_tab", lambda url, launch: CookieJarTab())
+    assert "caf auth-sync" in CliRunner().invoke(cc.cli, ["login"]).output
+
+
+def test_connect_headless_uses_saved_session(monkeypatch):
+    monkeypatch.setenv("CAF_HEADLESS", "1")
+    write_local(saved())
+    monkeypatch.setattr(cc, "open_tab", lambda url, launch: CookieJarTab())
+    assert json.loads(CliRunner().invoke(cc.cli, ["connect", "--json"]).output)["connected"] is True
+
+
+def test_auth_status_reports_pending():
+    write_local(saved(), pending=True)
+    assert json.loads(CliRunner().invoke(cc.cli, ["auth-status", "--json"]).output)["source"] == "pending"
+
+
+def test_auth_status_shows_no_cookie_values():
+    write_local(saved())
+    assert "s2" not in CliRunner().invoke(cc.cli, ["auth-status", "--json"]).output
+
+
+def test_auth_sync_without_local_session_names_login():
+    assert "caf login" in CliRunner().invoke(cc.cli, ["auth-sync"]).output
+
+
+def test_auth_sync_still_pending_exits_3(isolated_session):
+    write_local(saved(), pending=True)
+    isolated_session.answers["save"] = {"source": "pending", "pending": True}
+    assert CliRunner().invoke(cc.cli, ["auth-sync"]).exit_code == 3
+
+
+def test_auth_sync_to_vault_clears_marker(isolated_session):
+    write_local(saved(), pending=True)
+    isolated_session.answers["save"] = {"source": "vault", "pending": False}
+    CliRunner().invoke(cc.cli, ["auth-sync"])
+    assert not cc.CONFIG_PATH.with_suffix(".pending").exists()
+
+
+def test_launch_chrome_headless_flag(monkeypatch):
+    launched = []
+    monkeypatch.setenv("CAF_HEADLESS", "1")
+    monkeypatch.setattr(cc, "_chrome_binary", lambda: "/stub/chrome")
+    monkeypatch.setattr(cc.subprocess, "Popen", lambda args, **kw: launched.append(args))
+    cc._launch_chrome("http://localhost:9225", cc.HOME_URL)
+    assert "--headless=new" in launched[0]
+
+
+def test_launch_chrome_windowed_on_mac(monkeypatch):
+    launched = []
+    monkeypatch.setattr(cc, "_chrome_binary", lambda: "/stub/chrome")
+    monkeypatch.setattr(cc.subprocess, "Popen", lambda args, **kw: launched.append(args))
+    cc._launch_chrome("http://localhost:9225", cc.HOME_URL)
+    assert "--headless=new" not in launched[0]
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-q", *sys.argv[1:]]))

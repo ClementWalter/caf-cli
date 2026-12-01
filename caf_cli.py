@@ -39,6 +39,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import unicodedata
 import urllib.parse
@@ -142,6 +143,13 @@ MESSAGE_KINDS = {"courriercaf": "courrier", "mailcaf": "courriel", "courrierallo
 
 NOT_LOGGED = ("Not signed in to caf.fr — run `caf connect` (the connect tool in Claude): it opens a Chrome "
               "window on the CAF login page; sign in there, then retry.")
+# A machine without a screen cannot show the login page: the session comes from the Mac.
+NOT_LOGGED_HEADLESS = ("Not signed in to caf.fr and this machine has no display to sign in on. Log in on the Mac "
+                       "with `caf login`, then run `caf auth-sync` there (or copy its ~/.config/caf-cli/config.json "
+                       "here), then retry.")
+# Cookies that never travel between machines: the bot manager's (Radware/ShieldSquare) proofs belong to
+# the browser that earned them, and analytics ids carry no session.
+UNSHARED_COOKIES = re.compile(r"^(__uzm|uzmx|__ss|dtCookie$|dtPC$|dtSa$|rxVisitor$|rxvt$|atuserid$|atidvisitor$)")
 
 
 def env_value(name: str) -> str:
@@ -158,6 +166,16 @@ def default_out() -> Path:
 
 DEFAULT_CDP = env_value("CAF_CDP_URL") or "http://localhost:9225"
 PROFILE_DIR = Path(env_value("CAF_CHROME_PROFILE") or Path.home() / ".caf-chrome")
+CONFIG_PATH = Path.home() / ".config" / "caf-cli" / "config.json"
+CONNECTOR = "caf"
+
+
+def headless() -> bool:
+    """CAF_HEADLESS=1/0 decides; otherwise Chrome runs headless on a Linux machine without a display."""
+    forced = env_value("CAF_HEADLESS").lower()
+    if forced:
+        return forced not in ("0", "false", "no")
+    return sys.platform.startswith("linux") and not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
 
 # Runs one API call in the page: mints a JWT (cached until 30 s before expiry),
 # fetches with a timeout, returns {status, ct, cd, text|b64}.
@@ -434,6 +452,157 @@ def build_email(topic: str, body: str, nom_caf: str, motif: str | None = None,
 
 
 # ---------------------------------------------------------------------------
+# Saved session (the vault contract): caf.fr cookies carried from the Mac to headless machines
+# ---------------------------------------------------------------------------
+
+# The fields Network.setCookies accepts, out of what Network.getAllCookies returns.
+COOKIE_FIELDS = ("name", "value", "domain", "path", "secure", "httpOnly", "sameSite", "expires")
+
+
+def shareable_cookies(cookies: list[dict]) -> list[dict]:
+    """The caf.fr session cookies worth saving: no bot-manager proofs, no analytics, no other site."""
+    out = []
+    for c in cookies:
+        domain = (c.get("domain") or "").lstrip(".")
+        if not (domain == "caf.fr" or domain.endswith(".caf.fr")) or UNSHARED_COOKIES.match(c.get("name") or ""):
+            continue
+        kept = {k: c[k] for k in COOKIE_FIELDS if k in c and c[k] is not None}
+        # Session cookies (`expires` -1) stay session cookies when injected.
+        if kept.get("expires", -1) <= 0:
+            kept.pop("expires", None)
+        out.append(kept)
+    return out
+
+
+def cookie_params(cookies: list[dict], now: float) -> list[dict]:
+    """Saved cookies Network.setCookies can take: shareable ones only, minus those already expired."""
+    return [c for c in shareable_cookies(cookies or [])
+            if c.get("name") and c.get("domain") and not 0 < c.get("expires", 0) < now]
+
+
+def broker_helper() -> str:
+    """Path of the optional `claudine-secret` vault broker."""
+    return shutil.which("claudine-secret") or str(Path.home() / ".local/bin/claudine-secret")
+
+
+def auth_broker(operation: str, config: dict | None = None) -> dict:
+    """Talk to the vault broker; the session travels on stdin, never argv. {} when it cannot help."""
+    args = [broker_helper(), "auth", operation, CONNECTOR]
+    if operation == "status":
+        args.append("--json")
+    try:
+        result = subprocess.run(args, check=False, input=json.dumps(config) if config is not None else None,
+                                capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    if result.returncode not in (0, 3) or not result.stdout.strip():
+        return {}
+    if operation == "load" and result.returncode != 0:
+        return {}
+    try:
+        payload = json.loads(result.stdout)
+    except ValueError:
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def _read_local() -> dict:
+    try:
+        data = json.loads(CONFIG_PATH.read_text())
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def load_session() -> tuple[dict, str]:
+    """(saved session, source): a pending local login first, then the vault, then the local copy."""
+    if CONFIG_PATH.with_suffix(".pending").exists() and CONFIG_PATH.exists():
+        return _read_local(), "pending"
+    vault = auth_broker("load")
+    if vault.get("cookies"):
+        return vault, "vault"
+    local = _read_local()
+    return (local, "local") if local else ({}, "none")
+
+
+def save_session_config(cfg: dict, sync: bool = True) -> dict:
+    """Atomic chmod-600 write, then a best-effort vault sync; returns the broker's metadata."""
+    CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    marker = CONFIG_PATH.with_suffix(".pending")
+    marker.touch(mode=0o600)
+    fd, tmp = tempfile.mkstemp(prefix=".auth-", dir=CONFIG_PATH.parent)
+    try:
+        with os.fdopen(fd, "w") as fh:
+            fh.write(json.dumps(cfg, indent=2) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, CONFIG_PATH)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+    if not sync:
+        log.warning("session saved to %s; vault synchronization is pending (`caf auth-sync`)", CONFIG_PATH)
+        return {"source": "pending", "pending": True}
+    if not Path(broker_helper()).exists():
+        marker.unlink(missing_ok=True)  # no vault on this machine: the local file is the source
+        return {"source": "local", "pending": False}
+    meta = auth_broker("save", cfg)
+    if meta.get("source") == "vault" and not meta.get("pending"):
+        marker.unlink(missing_ok=True)
+    else:
+        log.warning("session saved to %s; vault synchronization is pending (`caf auth-sync`)", CONFIG_PATH)
+    return meta
+
+
+def session_summary(cfg: dict, now: float) -> dict:
+    """What a saved session holds, without a single cookie value."""
+    cookies = cfg.get("cookies") or []
+    live = cookie_params(cookies, now)
+    expiries = [c["expires"] for c in live if c.get("expires")]
+    return {
+        "cookies": len(cookies),
+        "usable_cookies": len(live),
+        "saved_at": cfg.get("saved_at"),
+        "earliest_expiry": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(min(expiries))) if expiries else None,
+    }
+
+
+def not_logged() -> str:
+    return NOT_LOGGED_HEADLESS if headless() else NOT_LOGGED
+
+
+def signed_out_error(href: str, injected: dict | None) -> str:
+    """Why the tab is not on Mon Compte, and the fix."""
+    host = urllib.parse.urlparse(href).hostname or href or "a blank page"
+    if host != LOGIN_HOST:
+        return (f"caf.fr did not open Mon Compte: the browser landed on {host} instead of {LOGIN_HOST} or "
+                f"{urllib.parse.urlparse(ORIGIN).hostname} (bot check or outage). Retry later; "
+                "this CLI never answers a bot check.")
+    if injected:
+        return (f"The saved caf.fr session ({injected['source']}, saved {injected.get('saved_at') or 'at an unknown time'}) "
+                f"was rejected: it has expired. {not_logged()}")
+    return not_logged()
+
+
+def inject_session(tab: Tab) -> dict | None:
+    """Put the saved session's cookies into the browser; None when there is nothing usable to put."""
+    cfg, source = load_session()
+    cookies = cookie_params(cfg.get("cookies") or [], time.time())
+    if not cookies:
+        return None
+    tab.call("Network.setCookies", {"cookies": cookies})
+    log.info("loaded the saved caf.fr session (%s, %d cookies)", source, len(cookies))
+    return {"source": source, "saved_at": cfg.get("saved_at")}
+
+
+def save_session(tab: Tab, sync: bool) -> dict:
+    """Save the signed-in browser's caf.fr session locally and, with sync, to the vault."""
+    cookies = shareable_cookies(tab.call("Network.getAllCookies").get("cookies") or [])
+    cfg = {"cookies": cookies, "saved_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+    return save_session_config(cfg, sync)
+
+
+# ---------------------------------------------------------------------------
 # CDP plumbing
 # ---------------------------------------------------------------------------
 
@@ -467,10 +636,13 @@ def _launch_chrome(cdp_url: str, url: str) -> None:
         raise click.ClickException(
             "Chrome not found; install Google Chrome or start one with "
             f"--remote-debugging-port={port} --user-data-dir={PROFILE_DIR}")
-    log.info("starting the dedicated Chrome (profile %s, port %s)", PROFILE_DIR, port)
+    log.info("starting the dedicated Chrome (profile %s, port %s%s)", PROFILE_DIR, port,
+             ", headless" if headless() else "")
+    # No display, no window: the session then comes from the saved cookies, never a sign-in.
+    extra = ["--headless=new"] if headless() else []
     subprocess.Popen(
         [binary, f"--remote-debugging-port={port}", f"--user-data-dir={PROFILE_DIR}",
-         "--no-first-run", "--no-default-browser-check", url],
+         "--no-first-run", "--no-default-browser-check", *extra, url],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
 
 
@@ -556,14 +728,25 @@ class Caf:
 
     def __init__(self, tab: Tab):
         self.tab = tab
+        self.injected: dict | None = None
 
     def ensure_on_portal(self) -> None:
-        """In-page fetches need the wwwd.caf.fr origin; a login page means signed out."""
+        """In-page fetches need the wwwd.caf.fr origin; a login page means signed out.
+
+        On the login page, the saved session (vault, then ~/.config/caf-cli/config.json) is
+        injected once and the portal reopened.
+        """
         href = self.tab.href()
+        if href.startswith(ORIGIN):
+            return
+        href = self.tab.navigate(HOME_URL)
+        if not href.startswith(ORIGIN) and urllib.parse.urlparse(href).hostname == LOGIN_HOST \
+                and self.injected is None:
+            self.injected = inject_session(self.tab) or {}
+            if self.injected:
+                href = self.tab.navigate(HOME_URL)
         if not href.startswith(ORIGIN):
-            href = self.tab.navigate(HOME_URL)
-        if not href.startswith(ORIGIN):
-            raise click.ClickException(NOT_LOGGED)
+            raise click.ClickException(signed_out_error(href, self.injected))
 
     def claims(self) -> dict | None:
         self.ensure_on_portal()
@@ -588,7 +771,7 @@ class Caf:
             log.warning("%s %s → %s, retrying in %ds", method, path, status or "network error", delay)
             time.sleep(delay)
         if status in (401, 302, 303):
-            raise click.ClickException(f"{status or 'redirect'} — caf.fr session expired. {NOT_LOGGED}")
+            raise click.ClickException(f"{status or 'redirect'} — caf.fr session expired. {not_logged()}")
         if status == 403:
             raise click.ClickException(f"403 — this account may not read {path}.")
         if status == 404:
@@ -672,12 +855,23 @@ def cli(ctx: click.Context, cdp_url: str, auto_launch: bool, debug: bool) -> Non
     ctx.obj = {"cdp_url": cdp_url, "auto_launch": auto_launch}
 
 
-@cli.command(epilog="\b\nExamples:\n  caf login\n  caf login --timeout 600")
+@cli.command(epilog="\b\nExamples:\n  caf login\n  caf login --timeout 600\n  caf login --no-sync")
 @click.option("--timeout", default=300, show_default=True, help="Seconds to wait for the sign-in.")
+@click.option("--sync/--no-sync", default=True, show_default=True,
+              help="Also save the session to the vault (`--no-sync` keeps it local and pending).")
 @click.pass_context
-def login(ctx: click.Context, timeout: int) -> None:
-    """Open the dedicated Chrome on Mon Compte and wait for the sign-in."""
+def login(ctx: click.Context, timeout: int, sync: bool) -> None:
+    """Open the dedicated Chrome on Mon Compte, wait for the sign-in, save the session.
+
+    The session's caf.fr cookies go to ~/.config/caf-cli/config.json and the
+    vault, so a machine without a display can use them.
+    """
     tab = open_tab(ctx.obj["cdp_url"], ctx.obj["auto_launch"])
+    if headless():
+        # No window to sign in: only a saved session can sign this browser in.
+        Caf(tab).claims()
+        click.echo("signed in (saved session)")
+        return
     if not tab.href().startswith(ORIGIN):
         tab.navigate(HOME_URL)
     tab.call("Page.bringToFront")
@@ -686,11 +880,15 @@ def login(ctx: click.Context, timeout: int) -> None:
     while time.time() < deadline:
         if tab.href().startswith(ORIGIN):
             try:
-                if Caf(tab).claims():
-                    click.echo("signed in")
-                    return
+                claims = Caf(tab).claims()
             except click.ClickException:
-                pass
+                claims = None
+            if claims:
+                save_session(tab, sync)
+                pending = CONFIG_PATH.with_suffix(".pending").exists()
+                click.echo(f"signed in; session saved to {CONFIG_PATH}"
+                           + (" (vault sync pending: run `caf auth-sync`)" if pending else ""))
+                return
         time.sleep(2)
     raise click.ClickException(f"not signed in after {timeout} s; re-run `caf login`.")
 
@@ -703,26 +901,64 @@ def connect(ctx: click.Context, as_json: bool) -> None:
 
     When it is not, the window shows the CAF login page: sign in there
     (numéro allocataire + mot de passe, or FranceConnect), then run any command.
+    Without a display, it tries the saved session instead.
     """
     tab = open_tab(ctx.obj["cdp_url"], ctx.obj["auto_launch"])
-    claims = None
-    if tab.href().startswith(ORIGIN):
-        try:
-            claims = Caf(tab).claims()
-        except click.ClickException:
-            claims = None
-    if not claims:
-        tab.navigate(HOME_URL)
+    try:
+        claims, error = Caf(tab).claims(), None
+    except click.ClickException as exc:
+        claims, error = None, exc.format_message()
+    on_login_page = urllib.parse.urlparse(tab.href()).hostname == LOGIN_HOST
+    if not claims and not headless():
         tab.call("Page.bringToFront")
+    if claims:
+        hint = None
+    elif headless() or not on_login_page:
+        hint = error or not_logged()
+    else:
+        hint = ("Sign in in the Chrome window that just opened on the CAF login page "
+                "(numéro allocataire + mot de passe, or FranceConnect), then ask again.")
     data = {
         "connected": bool(claims),
         "caf": (claims or {}).get("codeOrga"),
         "dossier": (claims or {}).get("matricule"),
-        "next": None if claims else "Sign in in the Chrome window that just opened on the CAF login page "
-                                     "(numéro allocataire + mot de passe, or FranceConnect), then ask again.",
+        "next": hint,
     }
     emit(data, as_json, lambda d: click.echo(
         f"connected\tCAF {d['caf']}\tdossier {d['dossier']}" if d["connected"] else f"not signed in\t{d['next']}"))
+
+
+@cli.command("auth-status", epilog="\b\nExamples:\n  caf auth-status\n  caf auth-status --json")
+@JSON_OPT
+def auth_status(as_json: bool) -> None:
+    """Where the saved session lives: source, pending sync, last sync, cookie count (no secrets)."""
+    meta = auth_broker("status") or {"connector": CONNECTOR, "source": "local" if CONFIG_PATH.exists() else "none",
+                                     "pending": False, "last_sync": None}
+    meta["local"] = CONFIG_PATH.exists()
+    if CONFIG_PATH.with_suffix(".pending").exists():
+        meta.update(source="pending", pending=True)
+    meta["local_session"] = session_summary(_read_local(), time.time()) if meta["local"] else None
+    meta["headless"] = headless()
+    local = meta["local_session"] or {}
+    emit(meta, as_json, lambda d: click.echo(
+        f"{d.get('source')}; pending={d.get('pending')}; local={d['local']}"
+        + (f"; saved {local.get('saved_at')}; {local.get('usable_cookies')}/{local.get('cookies')} cookies usable"
+           if local else "")))
+
+
+@cli.command("auth-sync", epilog="\b\nExamples:\n  caf auth-sync")
+def auth_sync() -> None:
+    """Push the locally saved session to the vault; exits 3 while still pending."""
+    if not CONFIG_PATH.exists():
+        raise click.ClickException(f"no saved session in {CONFIG_PATH}; log in on the Mac with `caf login` first.")
+    meta = auth_broker("save", _read_local())
+    if not meta:
+        raise click.ClickException("vault broker `claudine-secret` unavailable; the local session is kept.")
+    if meta.get("source") == "vault" and not meta.get("pending"):
+        CONFIG_PATH.with_suffix(".pending").unlink(missing_ok=True)
+    click.echo(json.dumps(meta))
+    if meta.get("pending"):
+        raise click.exceptions.Exit(3)
 
 
 @cli.command(epilog="\b\nExamples:\n  caf whoami\n  caf whoami --json")
@@ -733,7 +969,7 @@ def whoami(ctx: click.Context, as_json: bool) -> None:
     caf = client(ctx)
     claims = caf.claims()
     if not claims:
-        raise click.ClickException(NOT_LOGGED)
+        raise click.ClickException(not_logged())
     profile = caf.json(API["profil"]) or {}
     user = profile.get("utilisateur") or {}
     unread = (caf.json(API["non_lus"]) or {}).get("messagesNonLus")
